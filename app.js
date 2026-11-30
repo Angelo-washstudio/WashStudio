@@ -70,6 +70,33 @@ function localUnpaid() {
   var total = 0; rows.forEach(function (r) { total += r.amount; });
   return { rows: rows, total: total };
 }
+function r2(n) { return Math.round(n * 100) / 100; }
+/* Close day figures worked out from the copy kept on the phone (no waiting for the spreadsheet) */
+function localCash(date) {
+  if (!REP || !REP.cfg || date < REP.cutoff) return null;
+  var cashIn = 0, gcash = 0, exp = 0, cr = [], gr = [], er = [];
+  REP.entries.forEach(function (r) {
+    if (r.datePaid !== date) return; var row = { name: r.name, amount: r.amount, dateIn: r.dateIn };
+    if (r.status === 'Paid') { cashIn += r.amount; cr.push(row); } else if (r.status === 'GCash') { gcash += r.amount; gr.push(row); }
+  });
+  REP.expenses.forEach(function (x) { if (x.date === date) { exp += x.amount; er.push({ item: x.item, amount: x.amount }); } });
+  return { date: date, cashIn: r2(cashIn), gcash: r2(gcash), expenses: r2(exp), cashRows: cr, gcashRows: gr, expRows: er, saved: null, local: true };
+}
+/* Month totals from the phone copy, only when the whole month is inside the saved 45 days and the person is an owner */
+function localMonth(date) {
+  if (!REP || !REP.cfg || !isOwner()) return null;
+  var ym = date.slice(0, 7); if (ym + '-01' < REP.cutoff) return null;
+  var m = { customers: 0, kilos: 0, loads: 0, gross: 0, collected: 0, unpaid: 0, expenses: 0, net: 0 };
+  REP.entries.forEach(function (r) {
+    var paid = r.status !== 'Unpaid';
+    if (r.dateIn.slice(0, 7) === ym) { m.customers++; m.kilos += sumN(r.kilos); m.loads += sumN(r.load); m.gross += r.amount; if (!paid) m.unpaid += r.amount; }
+    if (paid && r.datePaid.slice(0, 7) === ym) m.collected += r.amount;
+  });
+  REP.expenses.forEach(function (x) { if (x.date.slice(0, 7) === ym) m.expenses += x.amount; });
+  m.net = m.gross - m.expenses;
+  var d = localDay(date); d.month = m; d.monthLabel = new Date(ym + '-01T00:00:00Z').toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  return d;
+}
 function findLocal(id) { var e = REP ? REP.entries : []; for (var i = 0; i < e.length; i++) if (e[i].id === id) return e[i]; return null; }
 function repEnsure() { if (!REP) REP = { at: 0, cutoff: '9999-99-99', today: '', entries: [], expenses: [], cfg: null }; return REP; }
 function applySnapshot(s) {
@@ -251,6 +278,22 @@ function computeLocal() {
 }
 function refresh() {
   var t = S.tab;
+  if (t === 'close' || t === 'month') {
+    var loc = (t === 'close') ? localCash(S.date) : localMonth(S.date);
+    if (loc) {
+      if (t === 'close') S.cash = loc; else S.day = loc;
+      render();
+      /* ask the spreadsheet quietly; it adds the saved count (close) or the exact totals (month) */
+      var dd = S.date;
+      flush().then(function () { return t === 'close' ? run('saveEntry', { op: 'cashGet', date: dd }) : run('getDay', dd); }).then(function (r) {
+        if (S.tab !== t || S.date !== dd) return;
+        if (t === 'month') { S.day = r; render(); return; }
+        var untouched = !$('c_cnt') || ($('c_cnt').value === '' && $('c_open').value === '' && $('c_note').value === '');
+        if (untouched) { S.cash = r; render(); } else if (S.cash) { S.cash.saved = r.saved; }
+      }).catch(function () { });
+      return Promise.resolve();
+    }
+  }
   if (t === 'close' || t === 'audit' || t === 'people' || t === 'month') {
     busy(true);
     return flush().then(function () {
