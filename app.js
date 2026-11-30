@@ -205,7 +205,16 @@ function wsLogin(name, pin) {
   return netCall('login', [name, pin]).then(function (r) {
     S.tok = r.token;
     return storeVerifier(name, r.init.user, pin).catch(function () { })
-      .then(function () { return flush(); }).then(function () { return loadQ().length ? null : netCall('snapshot', [], 60000).then(applySnapshot, function () { }); }).catch(function () { })
+      .then(function () { return flush(); }).then(function () {
+        if (loadQ().length) return null;
+        var p = netCall('snapshot', [], 60000).then(applySnapshot, function () { });
+        /* already have a copy on this phone: open right away and refresh it in the background */
+        if (REP && REP.cfg && REP.entries && REP.entries.length) {
+          NET.syncP = p.then(function () { if (S.init && $('modal').classList.contains('hidden') && ['close', 'audit', 'people', 'month'].indexOf(S.tab) < 0 && document.activeElement !== $('q')) { if (!computeLocal()) render(); } }).catch(function () { }).then(function () { NET.syncP = null; });
+          return null;
+        }
+        return p;
+      }).catch(function () { })
       .then(function () { r.init.day = null; return r; });
   }, function (e) { if (!e.offline) throw e; return offlineLogin(name, pin); });
 }
