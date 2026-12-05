@@ -159,6 +159,7 @@ function wsDelete(fn, id) {
 function flush() {
   if (NET.flushP) return NET.flushP;
   var q = loadQ(); if (!q.length) return Promise.resolve(true);
+  if (NET.loginP) return NET.loginP.then(function () { return flush(); }, function () { return false; });
   if (!S.tok) return netCall('ping', []).then(function () { askSyncPin(); return false; }, function () { updateNetBar(); return false; });
   var batch = q.slice(0, 25);
   NET.flushP = netCall('batch', [batch.map(function (o) { return { fn: o.fn, args: o.args, by: o.by, at: o.at }; })], 60000).then(function (res) {
@@ -251,7 +252,7 @@ function toast(msg) {
   var t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
   clearTimeout(toast._t); toast._t = setTimeout(function () { t.classList.add('hidden'); }, 3200);
 }
-function fail(e) { busy(false); if (e && /SESSION_EXPIRED/.test(String(e.message || ''))) { S.tok = ''; showLogin('Please log in again.'); return; } toast(friendly(e && e.message)); }
+function fail(e) { busy(false); if (!S.init) return; if (e && /SESSION_EXPIRED/.test(String(e.message || ''))) { S.tok = ''; showLogin('Please log in again.'); return; } toast(friendly(e && e.message)); }
 
 function addDays(s, n) { var d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
 function longDate(s) { return new Date(s + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); }
@@ -690,7 +691,7 @@ function showLogin(msg) {
     '<label>PIN<input class="pinin" id="l_pin" data-t="pin" type="password" inputmode="numeric" autocomplete="off"></label>' +
     '<div class="err" id="l_err">' + esc(msg || '') + '</div><div class="actions"><button class="primary" id="l_go">Log in</button></div></div>';
   if ($('l_user')) $('l_user').focus();
-  S.pick = null;
+  S.pick = null; warm();
 
 }
 function showFirst(name) {
@@ -703,9 +704,30 @@ function showFirst(name) {
 
 }
 function loginErr(e) { busy(false); var m = friendly(e && e.message); if ($('l_err')) $('l_err').textContent = m; if ($('l_pin')) { $('l_pin').value = ''; $('l_pin').focus(); } }
+/* ----- speed: wake the spreadsheet while the person types, and open at once when this phone already knows the PIN ----- */
+function warm() { if (Date.now() - (NET.warmAt || 0) < 45000) return; NET.warmAt = Date.now(); netCall('ping', []).catch(function () { }); }
+function localVerify(name, pin) {
+  var ver = lsGet('ws_ver', {}), k = String(name).toLowerCase(), v = ver[k], lock = lsGet('ws_lock', {});
+  if (!v || !REP || !REP.cfg || !REP.entries || !REP.entries.length || (lock[k] && lock[k].until > Date.now())) return Promise.resolve(null);
+  return pbkdf(pin, v.salt).then(function (h) {
+    if (h !== v.hash) return null;
+    var c = REP.cfg; return { user: { name: v.name, role: v.role, email: v.name }, today: localToday(), addOns: c.addOns, expenseItems: c.expenseItems, names: c.names, services: c.services, prices: c.prices, day: null };
+  }, function () { return null; });
+}
+function bgLogin(name, pin) {
+  var p = netCall('login', [name, pin]).then(function (r) {
+    if (!S.init || S.init.user.name !== r.init.user.name) return; /* logged out meanwhile */
+    S.tok = r.token; return storeVerifier(name, r.init.user, pin).catch(function () { });
+  }, function (e) {
+    if (e && e.offline) return; /* no Wi-Fi: keep working here, the app asks for the PIN again when Wi-Fi is back */
+    var ver = lsGet('ws_ver', {}); delete ver[String(name).toLowerCase()]; lsSet('ws_ver', ver);
+    if (S.init && String(S.init.user.name).toLowerCase() === String(name).toLowerCase()) { NET.loginP = null; showLogin(friendly(e && e.message)); }
+  }).then(function () { NET.loginP = null; if (S.init && S.tok) bgSync(true); });
+  return p;
+}
 function doLogin() {
   var u = cleanText($('l_user').value).trim(), pin = $('l_pin').value; if (!u) { $('l_err').textContent = 'Type your username.'; return; } if (pin.length < 4) { $('l_err').textContent = 'Type your PIN.'; return; }
-  S.pick = { name: u }; busy(true); wsLogin(u, pin).then(function (r) { busy(false); start(r.init); }).catch(function (e) { if (/NO_PIN/.test(String((e && e.message) || ''))) { busy(false); showFirst(u); } else loginErr(e); });
+  S.pick = { name: u }; busy(true); localVerify(u, pin).then(function (init) { if (init) { S.tok = ''; busy(false); NET.loginP = bgLogin(u, pin); start(init); return; } return wsLogin(u, pin).then(function (r) { busy(false); start(r.init); }); }).catch(function (e) { if (/NO_PIN/.test(String((e && e.message) || ''))) { busy(false); showFirst(u); } else loginErr(e); });
 }
 function doFirstPin() {
   var a = $('l_pin').value, b = $('l_pin2').value; if (a.length !== 6) { $('l_err').textContent = 'The owner PIN must be 6 digits.'; return; } if (a !== b) { $('l_err').textContent = 'The two PINs are not the same.'; return; }
@@ -715,7 +737,7 @@ function doLogout(auto) {
   var done = function () { showLogin(auto ? 'Logged out because the app was not used for 5 minutes.' : 'Logged out.'); };
   run('logout').then(done, done);
 }
-setInterval(function () { if (S.init && Date.now() - S.idleAt > 3600000) { doLogout(true); } }, 15000);
+setInterval(function () { if (S.init && Date.now() - S.idleAt > 3600000) { doLogout(true); } if (S.init && S.tok && !document.hidden && Date.now() - (NET.warmAt || 0) > 240000) { NET.warmAt = Date.now(); netCall('ping', []).catch(function () { }); } }, 15000);
 ['click', 'touchstart', 'keydown', 'input'].forEach(function (n) { document.addEventListener(n, function () { S.idleAt = Date.now(); }, true); });
 document.addEventListener('keydown', function (ev) { if (ev.key !== 'Enter') return; if (ev.target.id === 'l_user') { $('l_pin').focus(); } else if (ev.target.id === 'l_pin') { if ($('l_go')) doLogin(); else if ($('l_first')) $('l_pin2').focus(); } });
 
